@@ -1,0 +1,35 @@
+services:
+  leader:
+    build: .
+    command: ./bin/myserver 8080
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/usr/src/app/data
+    networks:
+      - redis-net
+
+  follower:
+    build: .
+    command: ./bin/myserver 8081
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./data:/usr/src/app/data
+    networks:
+      - redis-net
+
+  load-balancer:
+    build: .
+    command: ./bin/mylb
+    ports:
+      - "5000:5000"
+    depends_on:
+      - leader
+      - follower
+    networks:
+      - redis-net
+
+networks:
+  redis-net:
+    driver: bridge
