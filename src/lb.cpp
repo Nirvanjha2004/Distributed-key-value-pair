@@ -8,33 +8,89 @@
 #include <vector>
 #include <sstream>
 #include <netdb.h>
-// --- BACKEND SE BAAT KARNE WALA FUNCTION ---
-// Ye function Leader/Follower ko call lagata hai
+#include <queue>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 
+// --- THREAD POOL CLASS ---
+class ThreadPool {
+public:
+    ThreadPool(size_t threads) {
+        for (size_t i = 0; i < threads; ++i) {
+            workers.emplace_back([this] {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(this->queue_mutex);
+                        this->condition.wait(lock, [this] { return this->stop || !this->tasks.empty(); });
+                        if (this->stop && this->tasks.empty()) return;
+                        task = std::move(this->tasks.front());
+                        this->tasks.pop();
+                    }
+                    task();
+                }
+            });
+        }
+    }
+    void enqueue(std::function<void()> task) {
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            tasks.emplace(std::move(task));
+        }
+        condition.notify_one();
+    }
+    ~ThreadPool() {
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            stop = true;
+        }
+        condition.notify_all();
+        for (std::thread &worker : workers) worker.join();
+    }
+private:
+    std::vector<std::thread> workers;
+    std::queue<std::function<void()>> tasks;
+    std::mutex queue_mutex;
+    std::condition_variable condition;
+    bool stop = false;
+};
+
+// --- BACKEND SE BAAT KARNE WALA FUNCTION ---
 std::string send_to_backend(std::string hostname, int backend_port, std::string command) {
     int sock = 0;
-    struct sockaddr_in serv_addr;
     char buffer[1024] = {0};
 
-    if ((sock = socket(AF_INET, SOCK_STREAM, 0)) < 0) return "ERROR: Socket creation failed\n";
+    struct addrinfo hints, *res;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;       // IPv4
+    hints.ai_socktype = SOCK_STREAM; // TCP
 
-    // --- NEW: Resolve Hostname (leader/follower) to IP ---
-    struct hostent *server = gethostbyname(hostname.c_str());
-    if (server == NULL) {
+    // Thread-safe DNS resolution
+    std::string port_str = std::to_string(backend_port);
+    if (getaddrinfo(hostname.c_str(), port_str.c_str(), &hints, &res) != 0) {
         return "ERROR: Could not resolve hostname (" + hostname + ")\n";
     }
 
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(backend_port);
-    // Copy the resolved IP into the address struct
-    bcopy((char *)server->h_addr, (char *)&serv_addr.sin_addr.s_addr, server->h_length);
-
-    if (connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
-        return "ERROR: Backend Down (" + hostname + ")\n";
+    if ((sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol)) < 0) {
+        freeaddrinfo(res);
+        return "ERROR: Socket creation failed\n";
     }
 
+    if (connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+        close(sock);
+        freeaddrinfo(res);
+        return "ERROR: Backend Down (" + hostname + ")\n";
+    }
+    
+    freeaddrinfo(res); // Memory leak bachane ke liye free karna zaruri hai
+
     send(sock, command.c_str(), command.length(), 0);
-    read(sock, buffer, 1024);
+    int valread = read(sock, buffer, 1023); // 1023 padho taaki last mein \0 bacha rahe
+    if (valread > 0) {
+        buffer[valread] = '\0'; // Safe string termination
+    }
+    
     close(sock);
     return std::string(buffer);
 }
@@ -43,7 +99,6 @@ void handle_client(int client_socket) {
     char buffer[4096] = {0};
     int valread = read(client_socket, buffer, 4096);
     
-    // Check if read failed
     if (valread <= 0) {
         close(client_socket);
         return;
@@ -56,14 +111,12 @@ void handle_client(int client_socket) {
 
     std::string response_body = "";
     int target_port = 0;
-    std::string target_host = ""; // NEW: Docker service name store karne ke liye
+    std::string target_host = ""; 
     std::string backend_command = "";
 
-    // URL Parsing
     if (url.find("/set?") == 0) {
         target_port = 8080;
-        target_host = "leader"; // Docker service name for Leader
-        
+        target_host = "leader"; 
         size_t key_pos = url.find("key=");
         size_t val_pos = url.find("&value=");
         
@@ -72,40 +125,34 @@ void handle_client(int client_socket) {
             std::string value = url.substr(val_pos + 7);
             backend_command = "SET " + key + " " + value;
         } else {
-            response_body = "Error: Invalid URL format (Use /set?key=...&value=...)";
+            response_body = "Error: Invalid URL format";
         }
     } 
     else if (url.find("/get?") == 0) {
         target_port = 8081;
-        target_host = "follower"; // Docker service name for Follower
-        
+        target_host = "follower"; 
         size_t key_pos = url.find("key=");
         if (key_pos != std::string::npos) {
             std::string key = url.substr(key_pos + 4);
             backend_command = "GET " + key;
         } else {
-            response_body = "Error: Invalid URL format (Use /get?key=...)";
+            response_body = "Error: Invalid URL format";
         }
     }
     else {
         response_body = "Welcome to C++ DB! Use /set or /get";
     }
 
-    // Backend Communication
     if (!backend_command.empty()) {
-        // NEW: Ab hum target_host bhi pass kar rahe hain
         std::string db_response = send_to_backend(target_host, target_port, backend_command);
-        
         if (!db_response.empty() && db_response.back() == '\n') db_response.pop_back();
         response_body = db_response;
     }
 
-    // HTTP Response construction
     std::string http_response = 
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/plain\r\n"
         "Content-Length: " + std::to_string(response_body.length()) + "\r\n"
-        "Access-Control-Allow-Origin: *\r\n" // Optional: Browser access ke liye
         "Connection: close\r\n"
         "\r\n" + 
         response_body;
@@ -115,7 +162,7 @@ void handle_client(int client_socket) {
 }
 
 int main() {
-    int PORT = 5000; // Load Balancer Port
+    int PORT = 5000; 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     
     sockaddr_in address;
@@ -127,18 +174,20 @@ int main() {
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     bind(server_fd, (struct sockaddr*)&address, sizeof(address));
-    listen(server_fd, 3);
+    listen(server_fd, 4096); // HIGH BACKLOG FOR LOAD TESTING
 
-    std::cout << "Load Balancer listening on Port " << PORT << "...\n";
-    std::cout << "Redirecting WRITES -> 8080, READS -> 8081\n";
+    std::cout << "Optimized Load Balancer listening on Port " << PORT << "...\n";
+    
+    // Create a pool of 16 worker threads
+    ThreadPool pool(16);
 
     while (true) {
         int addrlen = sizeof(address);
         int new_socket = accept(server_fd, (struct sockaddr*)&address, (socklen_t*)&addrlen);
-        
-        // Har user ke liye naya thread
-        std::thread t1(handle_client, new_socket);
-        t1.detach();
+        if (new_socket >= 0) {
+            // Send connection to the thread pool instead of creating a new thread
+            pool.enqueue([new_socket] { handle_client(new_socket); });
+        }
     }
     return 0;
 }

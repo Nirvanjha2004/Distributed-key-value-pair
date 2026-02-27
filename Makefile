@@ -1,5 +1,5 @@
 CXX      = g++
-CXXFLAGS = -std=c++17 -pthread
+CXXFLAGS = -std=c++17 -pthread -O3
 SRCDIR   = src
 BINDIR   = bin
 
